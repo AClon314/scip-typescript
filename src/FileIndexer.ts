@@ -18,6 +18,7 @@ import {
   SymbolInformation_Kind,
   SymbolInformationSchema,
   SymbolRole,
+  SyntaxKind,
 } from '@scip-code/scip'
 import * as ts from 'typescript'
 
@@ -113,6 +114,7 @@ export class FileIndexer {
     this.pushSymbolInformation(
       create(SymbolInformationSchema, {
         symbol: symbol.value,
+        displayName: moduleName.toWellFormed(),
         signatureDocumentation: signatureDocumentation(
           `module "${moduleName}"`
         ),
@@ -273,21 +275,30 @@ export class FileIndexer {
       if (!isDefinitionNode || scipSymbol.isEmpty() || scipSymbol.isLocal()) {
         // Skip enclosing ranges for these cases
       } else if (
-        ts.isVariableDeclaration(declaration) &&
+        (ts.isVariableDeclaration(declaration) ||
+          ts.isPropertyAssignment(declaration) ||
+          ts.isPropertyDeclaration(declaration)) &&
         declaration.initializer &&
         ts.isFunctionLike(declaration.initializer)
       ) {
-        // Cover the whole `export const name = ...` statement so the range
-        // encloses the name. Fall back to the declaration itself when the
-        // statement has several declarations or there is no statement (e.g.
-        // a `for` loop initializer).
-        const statement = declaration.parent.parent
-        enclosingRange = this.sourceInfo.range(
-          ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.length === 1
-            ? statement
-            : declaration
-        )
+        if (ts.isVariableDeclaration(declaration)) {
+          // Cover the whole `export const name = ...` statement so the range
+          // encloses the name. Fall back to the declaration itself when the
+          // statement has several declarations or there is no statement (e.g.
+          // a `for` loop initializer).
+          const statement = declaration.parent.parent
+          enclosingRange = this.sourceInfo.range(
+            ts.isVariableStatement(statement) &&
+              statement.declarationList.declarations.length === 1
+              ? statement
+              : declaration
+          )
+        } else {
+          // Property members (`obj.name = () => {}` and
+          // `class { name = () => {} }`) only have the declaration itself to
+          // enclose.
+          enclosingRange = this.sourceInfo.range(declaration)
+        }
       } else if (
         ts.isFunctionDeclaration(declaration) ||
         ts.isEnumDeclaration(declaration) ||
@@ -298,6 +309,15 @@ export class FileIndexer {
         ts.isConstructorDeclaration(declaration)
       ) {
         enclosingRange = this.sourceInfo.range(declaration)
+      }
+
+      // Fill `enclosing_range` for references (and any definitions that don't
+      // match the cases above) with the nearest enclosing function-like node.
+      // This is what makes call hierarchy (call site -> caller function)
+      // recoverable from the index. References previously never carried an
+      // enclosing range.
+      if (enclosingRange === undefined) {
+        enclosingRange = this.enclosingFunctionRange(node)
       }
 
       if (
@@ -323,6 +343,11 @@ export class FileIndexer {
           typedRange: range.toTypedRange(),
           symbol: scipSymbol.value,
           symbolRoles: role,
+          // Tag callees of call/new expressions so call edges can be read
+          // straight off the index (Occurrence.syntax_kind).
+          syntaxKind:
+            FileIndexer.callSyntaxKind(node) ??
+            SyntaxKind.UnspecifiedSyntaxKind,
 
           diagnostics: FileIndexer.diagnosticsFor(sym, isDefinitionNode),
         })
@@ -432,6 +457,7 @@ export class FileIndexer {
           docstring.length > 0
             ? [ts.displayPartsToString(docstring).toWellFormed()]
             : [],
+        displayName: symbolDisplayName(sym, declaration),
         signatureDocumentation: signatureDocumentation(
           this.sanitizeDocumentation(
             this.signatureForDocumentation(node, sym, declaration)
@@ -471,6 +497,65 @@ export class FileIndexer {
         existing.relationships.push(relationship)
       }
     }
+  }
+
+  /**
+   * Nearest enclosing scope node (function / method / arrow / constructor /
+   * accessor / class). Falls back to the source file for module-level
+   * occurrences so every occurrence can carry an `enclosing_range`. Classes
+   * count as scopes because Jelly models a class body (field initializers,
+   * etc.) as the enclosing caller.
+   */
+  private enclosingFunctionRange(node: ts.Node): Range | undefined {
+    let current: ts.Node | undefined = node.parent
+    while (current) {
+      if (ts.isFunctionLike(current) || ts.isClassLike(current)) {
+        const range = this.sourceInfo.range(current)
+        if (range) {
+          return range
+        }
+      }
+      current = current.parent
+    }
+    // Module scope: use the whole file, starting at line 0 so the caller key
+    // matches Jelly's module node (`<file>:1`). `this.sourceInfo.range(sourceFile)`
+    // would instead start at the first token (after leading comments).
+    return new Range(
+      new Position(0, 0),
+      new Position(
+        this.sourceFile.getLineAndCharacterOfPosition(this.sourceFile.getEnd())
+          .line,
+        0
+      )
+    )
+  }
+
+  /**
+   * Returns `IdentifierFunction` when `node` is the callee of a
+   * `CallExpression` / `NewExpression`, including `foo()`, `obj.foo()`,
+   * `foo?.()` and `new Foo()`. Returns undefined otherwise.
+   */
+  private static callSyntaxKind(node: ts.Node): SyntaxKind | undefined {
+    if (!ts.isIdentifier(node) && !ts.isPrivateIdentifier(node)) {
+      return undefined
+    }
+    const parent = node.parent
+    if (
+      (ts.isCallExpression(parent) || ts.isNewExpression(parent)) &&
+      parent.expression === node
+    ) {
+      return SyntaxKind.IdentifierFunction
+    }
+    if (ts.isPropertyAccessExpression(parent) && parent.name === node) {
+      const grandparent = parent.parent
+      if (
+        (ts.isCallExpression(grandparent) || ts.isNewExpression(grandparent)) &&
+        grandparent.expression === parent
+      ) {
+        return SyntaxKind.IdentifierFunction
+      }
+    }
+    return undefined
   }
 
   private pushOccurrence(occurrence: Occurrence): void {
@@ -1266,6 +1351,13 @@ function bindingElementKind(
     return variableKind(owner)
   }
   return Kind.Variable
+}
+
+function symbolDisplayName(sym: ts.Symbol, declaration: ts.Node): string {
+  const named = declarationName(declaration)
+  const text = named?.getText()
+  if (text) return text.replace(/^['"`]|['"`]$/g, '').toWellFormed()
+  return sym.getName().toWellFormed()
 }
 
 function declarationName(node: ts.Node): ts.Node | undefined {

@@ -1,6 +1,19 @@
 // language TypeScript
 // < definition enclosing-ranges-ts 1.0.0 `index.ts`/
 
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Foo#bar.
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Foo#test.
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Single#[T]
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Single#t.
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Single#[T]
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/SimpleEnum#Case1.
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/SimpleEnum#Case2.
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/SimpleEnum#
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/ComplexTypeAlias#[T]
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Single#
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Single#
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/ComplexTypeAlias#[T]
+// < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/PageLoad#
 // format-options: showRanges
 
 // < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Foo#
@@ -50,6 +63,11 @@ type ComplexTypeAlias<T> = Single<Single<T>>
 // < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/ComplexTypeAlias#
 
 // < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/PageLoad#
+//              ⌄ start enclosing_range typescript 6.0.3 lib/`lib.es5.d.ts`/Promise#
+//              ⌄ start enclosing_range typescript 6.0.3 lib/`lib.es2015.iterable.d.ts`/Promise#
+//              ⌄ start enclosing_range typescript 6.0.3 lib/`lib.es2015.promise.d.ts`/Promise.
+//              ⌄ start enclosing_range typescript 6.0.3 lib/`lib.es2015.symbol.wellknown.d.ts`/Promise#
+//              ⌄ start enclosing_range typescript 6.0.3 lib/`lib.es2018.promise.d.ts`/Promise#
 type PageLoad = () => Promise<number>
 //   ^^^^^^^^ definition enclosing-ranges-ts 1.0.0 `index.ts`/PageLoad#
 //                    ^^^^^^^ reference typescript 6.0.3 lib/`lib.es5.d.ts`/Promise#
@@ -57,6 +75,11 @@ type PageLoad = () => Promise<number>
 //                    ^^^^^^^ reference typescript 6.0.3 lib/`lib.es2015.promise.d.ts`/Promise.
 //                    ^^^^^^^ reference typescript 6.0.3 lib/`lib.es2015.symbol.wellknown.d.ts`/Promise#
 //                    ^^^^^^^ reference typescript 6.0.3 lib/`lib.es2018.promise.d.ts`/Promise#
+//              ^ end enclosing_range typescript 6.0.3 lib/`lib.es2018.promise.d.ts`/Promise#
+//              ^ end enclosing_range typescript 6.0.3 lib/`lib.es2015.symbol.wellknown.d.ts`/Promise#
+//              ^ end enclosing_range typescript 6.0.3 lib/`lib.es2015.promise.d.ts`/Promise.
+//              ^ end enclosing_range typescript 6.0.3 lib/`lib.es2015.iterable.d.ts`/Promise#
+//              ^ end enclosing_range typescript 6.0.3 lib/`lib.es5.d.ts`/Promise#
 // < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/PageLoad#
 
 // < start enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/load.
@@ -77,3 +100,16 @@ const first = () => 1,
 // ^ end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/second.
 
 // < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/PageLoad#
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/ComplexTypeAlias#[T]
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Single#
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Single#
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/ComplexTypeAlias#[T]
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/SimpleEnum#
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/SimpleEnum#Case2.
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/SimpleEnum#Case1.
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Single#[T]
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Single#t.
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Single#[T]
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Foo#test.
+// < end enclosing_range enclosing-ranges-ts 1.0.0 `index.ts`/Foo#bar.
