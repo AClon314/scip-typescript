@@ -7,21 +7,26 @@
 #
 # Alternate way of determining the Index digest using the docker CLI.
 #
-# $ docker buildx imagetools inspect node:24.19.0-slim
-# Name:      docker.io/library/node:24.19.0-slim
+# $ docker buildx imagetools inspect node:<version>-slim
+# Name:      docker.io/library/node:<version>-slim
 # MediaType: application/vnd.oci.image.index.v1+json
-# Digest:    sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03
+# Digest:    sha256:<index digest>
 # And use this digest in FROM
-ARG base_sha=3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03
+#
+# Keep the tag and digest inline in FROM: Renovate can't update a digest that
+# is split across an ARG and FROM.
+FROM node:24.22.2-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
 
-FROM node:24.19.0-slim@sha256:${base_sha}
-
-ENV NODE_OPTIONS=--max-old-space-size=4096
+# --use-openssl-ca makes Node (and npm/yarn/pnpm) trust the Debian CA store
+# instead of the CA list compiled into each Node binary. This also covers older
+# Node versions that auto-indexing installs with `n install auto`, whose bundled
+# CA lists can't be patched.
+ENV NODE_OPTIONS="--max-old-space-size=4096 --use-openssl-ca"
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends git bash curl ca-certificates python3 make build-essential automake autoconf && \
     rm -rf /var/lib/apt/lists/* && \
-    npm install -g n@10.2.0 yarn@1.22.22 pnpm@11.22.0 --force
+    npm install -g n@10.2.0 yarn@1.22.22 pnpm@12.18.0 --force
 
 WORKDIR /app
 

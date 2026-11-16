@@ -5,20 +5,27 @@ import { EOL } from 'os'
 import * as path from 'path'
 import * as url from 'url'
 
+import { create, toBinary } from '@bufbuild/protobuf'
+import {
+  type Index,
+  IndexSchema,
+  MetadataSchema,
+  TextEncoding,
+  ToolInfoSchema,
+} from '@scip-code/scip'
 import * as ts from 'typescript'
 
-import packageJson from '../package.json'
+import packageJson from '../package.json' with { type: 'json' }
 
 import {
   GlobalCache,
   mainCommand,
   MultiProjectOptions,
   ProjectOptions,
-} from './CommandLineOptions'
-import { inferTsconfig } from './inferTsconfig'
-import { ProjectIndexer } from './ProjectIndexer'
-import * as scip from './scip'
-import { svelteFileExtension } from './Svelte'
+} from './CommandLineOptions.js'
+import { inferTsconfig } from './inferTsconfig.js'
+import { ProjectIndexer } from './ProjectIndexer.js'
+import { svelteFileExtension } from './Svelte.js'
 
 export function main(): void {
   mainCommand((projects, options) => indexCommand(projects, options)).parse(
@@ -47,29 +54,9 @@ export function indexCommand(
   }
   const output = fs.openSync(options.output, 'w')
   let documentCount = 0
-  const definedSymbols = new Set<string>()
-  const referencedSymbols = new Set<string>()
-  const writeIndex = (index: scip.scip.Index): void => {
+  const writeIndex = (index: Index): void => {
     documentCount += index.documents.length
-    for (const document of index.documents) {
-      for (const symbol of document.symbols) {
-        definedSymbols.add(symbol.symbol)
-        for (const relationship of symbol.relationships) {
-          if (
-            relationship.symbol &&
-            !relationship.symbol.startsWith('local ')
-          ) {
-            referencedSymbols.add(relationship.symbol)
-          }
-        }
-      }
-      for (const occurrence of document.occurrences) {
-        if (occurrence.symbol && !occurrence.symbol.startsWith('local ')) {
-          referencedSymbols.add(occurrence.symbol)
-        }
-      }
-    }
-    fs.writeSync(output, index.serializeBinary())
+    fs.writeSync(output, toBinary(IndexSchema, index))
   }
 
   const cache: GlobalCache = {
@@ -80,11 +67,11 @@ export function indexCommand(
   }
   try {
     writeIndex(
-      new scip.scip.Index({
-        metadata: new scip.scip.Metadata({
-          project_root: url.pathToFileURL(options.cwd).toString(),
-          text_document_encoding: scip.scip.TextEncoding.UTF8,
-          tool_info: new scip.scip.ToolInfo({
+      create(IndexSchema, {
+        metadata: create(MetadataSchema, {
+          projectRoot: url.pathToFileURL(options.cwd).toString(),
+          textDocumentEncoding: TextEncoding.UTF8,
+          toolInfo: create(ToolInfoSchema, {
             name: 'scip-typescript',
             version: packageJson.version,
             arguments: [],
@@ -107,13 +94,6 @@ export function indexCommand(
         cache
       )
     }
-    writeIndex(
-      new scip.scip.Index({
-        external_symbols: [...referencedSymbols]
-          .filter(symbol => !definedSymbols.has(symbol))
-          .map(symbol => new scip.scip.SymbolInformation({ symbol })),
-      })
-    )
   } finally {
     fs.close(output)
     if (documentCount > 0) {
@@ -184,7 +164,12 @@ function indexSingleProject(options: ProjectOptions, cache: GlobalCache): void {
   }
 }
 
-if (require.main === module) {
+// npm installs the bin as a symlink, so compare the real path of the script
+// Node was started with.
+if (
+  process.argv[1] &&
+  fs.realpathSync(process.argv[1]) === url.fileURLToPath(import.meta.url)
+) {
   main()
 }
 

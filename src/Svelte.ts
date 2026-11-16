@@ -3,10 +3,15 @@ import {
   SourceMapInput,
   TraceMap,
 } from '@jridgewell/trace-mapping'
+import { createRequire } from 'module'
 import { svelte2tsx } from 'svelte2tsx'
 import * as ts from 'typescript'
 
-import { SourceInfo } from './SourceInfo'
+import { termDescriptor, typeDescriptor } from './Descriptor.js'
+import { Position } from './Position.js'
+import { Range } from './Range.js'
+import { ScipSymbol } from './ScipSymbol.js'
+import { SourceInfo } from './SourceInfo.js'
 
 export const svelteFileExtension: ts.FileExtensionInfo = {
   extension: '.svelte',
@@ -18,8 +23,27 @@ export function isSvelteFile(fileName: string): boolean {
   return fileName.endsWith('.svelte')
 }
 
+// This is the shim documented and used by svelte2tsx for Svelte 4 and 5,
+// not a requirement to use Svelte 4. Resolve it from the same installed package
+// as the transformer so their helper declarations stay in sync.
+export function svelteShimPath(): string {
+  return createRequire(import.meta.url).resolve(
+    'svelte2tsx/svelte-shims-v4.d.ts'
+  )
+}
+
+// Generated names are a transformer compatibility contract, not Svelte's
+// public API. When upgrading svelte2tsx, verify the generated-declaration
+// contract test AND the semantic Svelte snapshots before updating these rules.
+export function sanitizeSvelteDocumentation(value: string): string {
+  return value
+    .replace(/\b__sveltets_\d+_IsomorphicComponent\b/g, 'Component')
+    .replace(/\b([A-Za-z_$][\w$]*)__SvelteComponent_/g, '$1')
+    .replace(/\$\$ComponentProps/g, 'Props')
+}
+
 export class SvelteSupport {
-  private readonly moduleResolutionCache: ts.ModuleResolutionCache
+  public readonly moduleResolutionCache: ts.ModuleResolutionCache
 
   constructor(
     private readonly host: ts.CompilerHost,
@@ -110,11 +134,7 @@ export class SvelteSupport {
     )
     this.sourceInfos.set(
       sourceFile,
-      new SvelteSourceInfo(
-        sourceFile,
-        text,
-        new TraceMap(transformed.map as SourceMapInput)
-      )
+      new SvelteSourceInfo(sourceFile, text, transformed.map as SourceMapInput)
     )
     return sourceFile
   }
@@ -190,26 +210,35 @@ class SvelteSourceInfo implements SourceInfo {
   public readonly isSvelte = true
   private readonly lines: string[]
   private readonly storeDeclarations = new Map<ts.Node, ts.Node>()
-  private readonly legacyPropRanges = new Map<ts.Node, number[]>()
+  private readonly legacyPropRanges = new Map<ts.Node, Range>()
+  // svelte2tsx emits high-resolution source maps, with a segment for most
+  // generated characters, and each decoded segment is a small array. Keep the
+  // encoded mappings and decode them only while this file is in use.
+  private traceMap: TraceMap | undefined
 
   constructor(
     private readonly sourceFile: ts.SourceFile,
-    public readonly text: string,
-    private readonly sourceMap: TraceMap | undefined
+    public readonly originalText: string,
+    private readonly sourceMap: SourceMapInput | undefined
   ) {
     this.fileName = sourceFile.fileName
-    this.lines = text.split('\n')
+    this.lines = originalText.split('\n')
     this.collectLegacyPropRanges()
     this.collectStoreDeclarations()
+    this.releaseCaches()
   }
 
-  public range(node: ts.Node): number[] | undefined {
+  public releaseCaches(): void {
+    this.traceMap = undefined
+  }
+
+  public range(node: ts.Node): Range | undefined {
     if (node.getSourceFile() !== this.sourceFile) {
       return undefined
     }
     if (ts.isSourceFile(node)) {
       const endLine = this.lines.length - 1
-      return toScipRange(0, 0, endLine, this.lines[endLine].length)
+      return toRange(0, 0, endLine, this.lines[endLine].length)
     }
     const legacyPropRange = this.legacyPropRanges.get(node)
     if (legacyPropRange) {
@@ -248,7 +277,7 @@ class SvelteSourceInfo implements SourceInfo {
     ) {
       return undefined
     }
-    return toScipRange(
+    return toRange(
       start.line,
       start.column,
       lastCharacter.line,
@@ -256,7 +285,46 @@ class SvelteSourceInfo implements SourceInfo {
     )
   }
 
-  public isComponentDeclaration(node: ts.Node): boolean {
+  public declarationSymbol(
+    node: ts.Node,
+    symbolForNode: (node: ts.Node) => ScipSymbol
+  ): ScipSymbol | undefined {
+    // Map declarations introduced by svelte2tsx to symbols for the original
+    // component, props, and stores instead of exposing generated helper symbols.
+    const canonicalDeclaration = this.canonicalDeclaration(node)
+    if (canonicalDeclaration !== node) {
+      // Store auto-subscriptions resolve to the original store, while generic
+      // parameters owned by the generated $$render resolve to the component.
+      return symbolForNode(canonicalDeclaration)
+    }
+    if (this.isComponentPropsDeclaration(node)) {
+      // Give generated inline component props a stable, cross-file identity so
+      // component attributes navigate to their declaration in the .svelte file.
+      return ScipSymbol.global(
+        symbolForNode(this.sourceFile),
+        typeDescriptor('Props')
+      )
+    }
+    if (this.isComponentDeclaration(node)) {
+      // The generated default export has no source range. Use the file symbol
+      // so imports and component tags navigate to the component document.
+      return symbolForNode(this.sourceFile)
+    }
+    if (
+      ts.isPropertyAssignment(node) &&
+      this.isComponentPropsDeclaration(node.parent)
+    ) {
+      // JavaScript-mode legacy components express props as generated object
+      // properties rather than a type. Give them the same stable Props members.
+      return ScipSymbol.global(
+        symbolForNode(node.parent),
+        termDescriptor(node.name.getText())
+      )
+    }
+    return undefined
+  }
+
+  private isComponentDeclaration(node: ts.Node): boolean {
     if (node.getSourceFile() !== this.sourceFile) {
       return false
     }
@@ -264,7 +332,7 @@ class SvelteSourceInfo implements SourceInfo {
     return name?.getText().endsWith('__SvelteComponent_') ?? false
   }
 
-  public isComponentPropsDeclaration(node: ts.Node): boolean {
+  private isComponentPropsDeclaration(node: ts.Node): boolean {
     if (node.getSourceFile() !== this.sourceFile) {
       return false
     }
@@ -300,7 +368,7 @@ class SvelteSourceInfo implements SourceInfo {
     )
   }
 
-  public canonicalDeclaration(node: ts.Node): ts.Node {
+  private canonicalDeclaration(node: ts.Node): ts.Node {
     if (ts.isFunctionDeclaration(node) && node.name?.text === '$$render') {
       return this.sourceFile
     }
@@ -318,9 +386,10 @@ class SvelteSourceInfo implements SourceInfo {
     if (!this.sourceMap) {
       return undefined
     }
+    this.traceMap ??= new TraceMap(this.sourceMap)
     const generated =
       this.sourceFile.getLineAndCharacterOfPosition(generatedOffset)
-    const original = originalPositionFor(this.sourceMap, {
+    const original = originalPositionFor(this.traceMap, {
       line: generated.line + 1,
       column: generated.character,
     })
@@ -342,7 +411,7 @@ class SvelteSourceInfo implements SourceInfo {
     node: ts.Identifier | ts.PrivateIdentifier | ts.StringLiteralLike,
     line: number,
     column: number
-  ): number[] | undefined {
+  ): Range | undefined {
     const lineText = this.lines[line]
     if (lineText === undefined || column < 0 || column > lineText.length) {
       return undefined
@@ -352,7 +421,7 @@ class SvelteSourceInfo implements SourceInfo {
       : [node.getText()]
     for (const candidate of candidates) {
       if (lineText.slice(column, column + candidate.length) === candidate) {
-        return [line, column, column + candidate.length]
+        return toRange(line, column, line, column + candidate.length)
       }
     }
     return undefined
@@ -395,7 +464,7 @@ class SvelteSourceInfo implements SourceInfo {
     // svelte2tsx does not source-map names in its generated legacy props type.
     // Reuse the corresponding top-level $$render variable range so the Props
     // member gets a definition on the original `export let` declaration.
-    const declarations = new Map<string, number[]>()
+    const declarations = new Map<string, Range>()
     const visit = (node: ts.Node): void => {
       if (
         ts.isVariableDeclaration(node) &&
@@ -476,13 +545,14 @@ function declarationName(node: ts.Node): ts.DeclarationName | undefined {
   return undefined
 }
 
-function toScipRange(
+function toRange(
   startLine: number,
   startColumn: number,
   endLine: number,
   endColumn: number
-): number[] {
-  return startLine === endLine
-    ? [startLine, startColumn, endColumn]
-    : [startLine, startColumn, endLine, endColumn]
+): Range {
+  return new Range(
+    new Position(startLine, startColumn),
+    new Position(endLine, endColumn)
+  )
 }

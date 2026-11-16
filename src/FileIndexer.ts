@@ -1,9 +1,28 @@
 import path from 'path'
 
+import { create } from '@bufbuild/protobuf'
+import {
+  type Descriptor,
+  type Diagnostic,
+  DiagnosticSchema,
+  DiagnosticTag,
+  type Document,
+  type Occurrence,
+  OccurrenceSchema,
+  type Relationship,
+  RelationshipSchema,
+  Severity,
+  type Signature,
+  SignatureSchema,
+  type SymbolInformation,
+  SymbolInformation_Kind,
+  SymbolInformationSchema,
+  SymbolRole,
+} from '@scip-code/scip'
 import * as ts from 'typescript'
 
-import { ProjectOptions } from './CommandLineOptions'
-import { Counter } from './Counter'
+import { ProjectOptions } from './CommandLineOptions.js'
+import { Counter } from './Counter.js'
 import {
   metaDescriptor,
   methodDescriptor,
@@ -12,34 +31,37 @@ import {
   termDescriptor,
   typeDescriptor,
   typeParameterDescriptor,
-} from './Descriptor'
-import { Input } from './Input'
-import { Packages } from './Packages'
-import { formatByteSizeAsHumanReadable } from './parseHumanByteSizeIntoNumber'
-import * as scip from './scip'
-import { ScipSymbol } from './ScipSymbol'
-import { SourceInfo } from './SourceInfo'
-import * as ts_inline from './TypeScriptInternal'
+} from './Descriptor.js'
+import { Input } from './Input.js'
+import { Packages } from './Packages.js'
+import { formatByteSizeAsHumanReadable } from './parseHumanByteSizeIntoNumber.js'
+import { Position } from './Position.js'
+import { Range } from './Range.js'
+import { ScipSymbol } from './ScipSymbol.js'
+import { SourceInfo } from './SourceInfo.js'
+import * as ts_inline from './TypeScriptInternal.js'
 
 export class FileIndexer {
   private localCounter = new Counter()
   private propertyCounters: Map<string, Counter> = new Map()
   private localSymbolTable: Map<ts.Node, ScipSymbol> = new Map()
-  private symbolInformation: Map<string, scip.scip.SymbolInformation> =
-    new Map()
+  private symbolInformation: Map<string, SymbolInformation> = new Map()
   private occurrenceKeys: Set<string> = new Set()
   private workingDirectoryRegExp: RegExp
   constructor(
     public readonly checker: ts.TypeChecker,
     public readonly options: ProjectOptions,
     public readonly input: Input,
-    public readonly document: scip.scip.Document,
+    public readonly document: Document,
     public readonly globalSymbolTable: Map<ts.Node, ScipSymbol>,
     public readonly globalConstructorTable: Map<ts.ClassDeclaration, boolean>,
     public readonly packages: Packages,
     public readonly sourceFile: ts.SourceFile,
     public readonly sourceInfo: SourceInfo,
-    public readonly sourceInfos: Map<ts.SourceFile, SourceInfo>
+    public readonly sourceInfos: Map<ts.SourceFile, SourceInfo>,
+    private readonly transformDocumentation: (
+      value: string
+    ) => string = value => value
   ) {
     this.workingDirectoryRegExp = new RegExp(options.cwd, 'g')
   }
@@ -49,7 +71,7 @@ export class FileIndexer {
     //   return
     // }
 
-    const byteSize = Buffer.from(this.sourceInfo.text).length
+    const byteSize = Buffer.from(this.sourceInfo.originalText).length
     if (
       this.options.maxFileByteSizeNumber &&
       byteSize > this.options.maxFileByteSizeNumber
@@ -67,34 +89,6 @@ export class FileIndexer {
 
     this.emitSourceFileOccurrence()
     this.visit(this.sourceFile)
-    const missingLocalDefinition = this.document.occurrences.find(
-      occurrence =>
-        occurrence.symbol.startsWith('local ') &&
-        (occurrence.symbol_roles & scip.scip.SymbolRole.Definition) !== 0 &&
-        !this.symbolInformation.has(occurrence.symbol)
-    )
-    if (missingLocalDefinition) {
-      throw new Error(
-        `local definition '${missingLocalDefinition.symbol}' has no SymbolInformation in '${this.document.relative_path}'`
-      )
-    }
-    // A SCIP local symbol is owned by one document. TypeScript can report
-    // synthetic or cross-file declaration candidates that the symbol algorithm
-    // cannot represent as locals in this document, so discard those unusable
-    // occurrences instead of emitting dangling local identities.
-    this.document.occurrences = this.document.occurrences.filter(
-      occurrence =>
-        !occurrence.symbol.startsWith('local ') ||
-        this.symbolInformation.has(occurrence.symbol)
-    )
-    // Relationships to locals have the same document-local ownership rule.
-    for (const symbol of this.document.symbols) {
-      symbol.relationships = symbol.relationships.filter(
-        relationship =>
-          !relationship.symbol.startsWith('local ') ||
-          this.symbolInformation.has(relationship.symbol)
-      )
-    }
   }
   private emitSourceFileOccurrence(): void {
     const symbol = this.scipSymbol(this.sourceFile)
@@ -102,22 +96,27 @@ export class FileIndexer {
       return
     }
     this.pushOccurrence(
-      new scip.scip.Occurrence({
-        range: [0, 0, 0],
-        enclosing_range: this.sourceInfo.range(this.sourceFile),
+      create(OccurrenceSchema, {
+        typedRange: new Range(
+          new Position(0, 0),
+          new Position(0, 0)
+        ).toTypedRange(),
+        typedEnclosingRange: this.sourceInfo
+          .range(this.sourceFile)
+          ?.toTypedEnclosingRange(),
         symbol: symbol.value,
-        symbol_roles: scip.scip.SymbolRole.Definition,
+        symbolRoles: SymbolRole.Definition,
       })
     )
     const moduleName =
       this.sourceFile.moduleName || path.basename(this.sourceInfo.fileName)
-    const language = this.sourceInfo.language ?? 'ts'
     this.pushSymbolInformation(
-      new scip.scip.SymbolInformation({
+      create(SymbolInformationSchema, {
         symbol: symbol.value,
-        display_name: moduleName,
-        documentation: [`\`\`\`${language}\nmodule "${moduleName}"\n\`\`\``],
-        kind: scip.scip.SymbolInformation.Kind.File,
+        signatureDocumentation: signatureDocumentation(
+          `module "${moduleName}"`
+        ),
+        kind: SymbolInformation_Kind.File,
       })
     )
   }
@@ -250,7 +249,7 @@ export class FileIndexer {
       declarations.length === 0 &&
       (isDefinition(node) || isPrototypeMemberDefinition)
     if (isDefinitionNode) {
-      role |= scip.scip.SymbolRole.Definition
+      role |= SymbolRole.Definition
     }
     if (declarations.length === 0) {
       declarations = ts.isConstructorDeclaration(node)
@@ -269,18 +268,26 @@ export class FileIndexer {
     for (const declaration of declarations) {
       let scipSymbol = this.scipSymbol(declaration)
 
-      let enclosingRange: number[] | undefined
+      let enclosingRange: Range | undefined
 
       if (!isDefinitionNode || scipSymbol.isEmpty() || scipSymbol.isLocal()) {
         // Skip enclosing ranges for these cases
       } else if (
-        (ts.isVariableDeclaration(declaration) ||
-          ts.isPropertyAssignment(declaration) ||
-          ts.isPropertyDeclaration(declaration)) &&
+        ts.isVariableDeclaration(declaration) &&
         declaration.initializer &&
         ts.isFunctionLike(declaration.initializer)
       ) {
-        enclosingRange = this.sourceInfo.range(declaration.initializer)
+        // Cover the whole `export const name = ...` statement so the range
+        // encloses the name. Fall back to the declaration itself when the
+        // statement has several declarations or there is no statement (e.g.
+        // a `for` loop initializer).
+        const statement = declaration.parent.parent
+        enclosingRange = this.sourceInfo.range(
+          ts.isVariableStatement(statement) &&
+            statement.declarationList.declarations.length === 1
+            ? statement
+            : declaration
+        )
       } else if (
         ts.isFunctionDeclaration(declaration) ||
         ts.isEnumDeclaration(declaration) ||
@@ -291,15 +298,6 @@ export class FileIndexer {
         ts.isConstructorDeclaration(declaration)
       ) {
         enclosingRange = this.sourceInfo.range(declaration)
-      }
-
-      // Track F: fill `enclosing_range` for references (and any definitions that
-      // don't match the cases above) with the nearest enclosing function-like
-      // node. This is what makes call hierarchy (call site -> caller function)
-      // recoverable from the index. References previously never carried an
-      // enclosing range.
-      if (enclosingRange === undefined) {
-        enclosingRange = this.enclosingFunctionRange(node)
       }
 
       if (
@@ -320,14 +318,11 @@ export class FileIndexer {
         continue
       }
       this.pushOccurrence(
-        new scip.scip.Occurrence({
-          enclosing_range: enclosingRange,
-          range,
+        create(OccurrenceSchema, {
+          typedEnclosingRange: enclosingRange?.toTypedEnclosingRange(),
+          typedRange: range.toTypedRange(),
           symbol: scipSymbol.value,
-          symbol_roles: role,
-          // Track F: tag callees of call/new expressions so call edges can be
-          // read straight off the index (Occurrence.syntax_kind).
-          syntax_kind: FileIndexer.callSyntaxKind(node),
+          symbolRoles: role,
 
           diagnostics: FileIndexer.diagnosticsFor(sym, isDefinitionNode),
         })
@@ -335,7 +330,7 @@ export class FileIndexer {
       if (isDefinitionNode) {
         this.addSymbolInformation(node, sym, declaration, scipSymbol)
         this.handleObjectBindingPattern(node, range)
-        // Only emit one symbol for definitions sites, see https://github.com/sourcegraph/lsif-typescript/issues/45
+        // Only emit one symbol for definitions sites, see https://github.com/sourcegraph/scip-typescript/issues/45
         break
       }
     }
@@ -352,7 +347,7 @@ export class FileIndexer {
    * //          ^^^^^^^^ references `Props.property` and defines a local parameter `property`
    * ```
    */
-  private handleObjectBindingPattern(node: ts.Node, range: number[]): void {
+  private handleObjectBindingPattern(node: ts.Node, range: Range): void {
     const isObjectBindingPatternProperty =
       ts.isIdentifier(node) &&
       ts.isBindingElement(node.parent) &&
@@ -368,8 +363,8 @@ export class FileIndexer {
         continue
       }
       this.pushOccurrence(
-        new scip.scip.Occurrence({
-          range,
+        create(OccurrenceSchema, {
+          typedRange: range.toTypedRange(),
           symbol: scipSymbol.value,
         })
       )
@@ -391,7 +386,7 @@ export class FileIndexer {
    */
   private handleShorthandPropertyValue(
     declaration: ts.Node,
-    range: number[]
+    range: Range
   ): void {
     if (!ts.isShorthandPropertyAssignment(declaration)) {
       return
@@ -410,8 +405,8 @@ export class FileIndexer {
         continue
       }
       this.pushOccurrence(
-        new scip.scip.Occurrence({
-          range,
+        create(OccurrenceSchema, {
+          typedRange: range.toTypedRange(),
           symbol: scipSymbol.value,
         })
       )
@@ -419,20 +414,9 @@ export class FileIndexer {
   }
 
   private sanitizeDocumentation(value: string): string {
-    // TypeScript signatures expose implementation names from svelte2tsx.
-    // Keep SCIP hover documentation in terms of the component source instead
-    // of leaking generated helpers that users cannot navigate to or import.
-    return (
-      value
-        // Absolute paths make documentation machine-specific.
-        .replace(this.workingDirectoryRegExp, '')
-        // Legacy-mode components are represented by this generated helper type.
-        .replace(/\b__sveltets_\d+_IsomorphicComponent\b/g, 'Component')
-        // Generic components get a generated `Name__SvelteComponent_` type.
-        .replace(/\b([A-Za-z_$][\w$]*)__SvelteComponent_/g, '$1')
-        // Inline `$props()` annotations are moved into this generated alias.
-        .replace(/\$\$ComponentProps/g, 'Props')
-    )
+    // Absolute paths make documentation machine-specific.
+    const documentation = value.replace(this.workingDirectoryRegExp, '')
+    return this.transformDocumentation(documentation)
   }
   private addSymbolInformation(
     node: ts.Node,
@@ -440,30 +424,26 @@ export class FileIndexer {
     declaration: ts.Node,
     symbol: ScipSymbol
   ): void {
-    const documentation = [
-      '```ts\n' +
-        this.sanitizeDocumentation(
-          this.signatureForDocumentation(node, sym, declaration)
-        ) +
-        '\n```',
-    ]
     const docstring = sym.getDocumentationComment(this.checker)
-    if (docstring.length > 0) {
-      documentation.push(ts.displayPartsToString(docstring))
-    }
-
     this.pushSymbolInformation(
-      new scip.scip.SymbolInformation({
+      create(SymbolInformationSchema, {
         symbol: symbol.value,
-        display_name: symbolDisplayName(sym, declaration),
-        documentation,
+        documentation:
+          docstring.length > 0
+            ? [ts.displayPartsToString(docstring).toWellFormed()]
+            : [],
+        signatureDocumentation: signatureDocumentation(
+          this.sanitizeDocumentation(
+            this.signatureForDocumentation(node, sym, declaration)
+          )
+        ),
         relationships: this.relationships(declaration, symbol),
         kind: symbolKind(declaration, sym),
       })
     )
   }
 
-  private pushSymbolInformation(info: scip.scip.SymbolInformation): void {
+  private pushSymbolInformation(info: SymbolInformation): void {
     const existing = this.symbolInformation.get(info.symbol)
     if (!existing) {
       this.symbolInformation.set(info.symbol, info)
@@ -472,91 +452,29 @@ export class FileIndexer {
     }
 
     // Overload declarations share one SCIP symbol but can contribute distinct
-    // signatures and relationships. SCIP permits only one SymbolInformation
-    // entry per symbol, so merge that metadata into the first entry.
-    for (const documentation of info.documentation) {
-      if (!existing.documentation.includes(documentation)) {
-        existing.documentation.push(documentation)
-      }
+    // signatures and relationships. Keep the first non-empty documentation
+    // and merge relationships into the single SymbolInformation entry.
+    if (existing.documentation.length === 0) {
+      existing.documentation = info.documentation
     }
+    existing.signatureDocumentation ??= info.signatureDocumentation
     for (const relationship of info.relationships) {
       const previous = existing.relationships.find(
         candidate => candidate.symbol === relationship.symbol
       )
       if (previous) {
-        previous.is_definition ||= relationship.is_definition
-        previous.is_reference ||= relationship.is_reference
-        previous.is_implementation ||= relationship.is_implementation
-        previous.is_type_definition ||= relationship.is_type_definition
+        previous.isDefinition ||= relationship.isDefinition
+        previous.isReference ||= relationship.isReference
+        previous.isImplementation ||= relationship.isImplementation
+        previous.isTypeDefinition ||= relationship.isTypeDefinition
       } else {
         existing.relationships.push(relationship)
       }
     }
   }
 
-  /**
-   * Track F: nearest enclosing scope node (function / method / arrow /
-   * constructor / accessor / class). Falls back to the source file for
-   * module-level occurrences so every occurrence can carry an
-   * `enclosing_range`. Classes count as scopes because Jelly models a class
-   * body (field initializers, etc.) as the enclosing caller.
-   */
-  private enclosingFunctionRange(node: ts.Node): number[] {
-    let current: ts.Node | undefined = node.parent
-    while (current) {
-      if (ts.isFunctionLike(current) || ts.isClassLike(current)) {
-        const range = this.sourceInfo.range(current)
-        if (range) {
-          return range
-        }
-      }
-      current = current.parent
-    }
-    // Module scope: use the whole file, starting at line 0 so the caller key
-    // matches Jelly's module node (`<file>:1`). `this.sourceInfo.range(sourceFile)`
-    // would instead start at the first token (after leading comments).
-    return [
-      0,
-      0,
-      this.sourceFile.getLineAndCharacterOfPosition(
-        this.sourceFile.getEnd()
-      ).line,
-      0,
-    ]
-  }
-
-  /**
-   * Track F: returns `IdentifierFunction` when `node` is the callee of a
-   * `CallExpression` / `NewExpression`, including `foo()`, `obj.foo()`,
-   * `foo?.()` and `new Foo()`. Returns undefined otherwise.
-   */
-  private static callSyntaxKind(
-    node: ts.Node
-  ): scip.scip.SyntaxKind | undefined {
-    if (!ts.isIdentifier(node) && !ts.isPrivateIdentifier(node)) {
-      return undefined
-    }
-    const parent = node.parent
-    if (
-      (ts.isCallExpression(parent) || ts.isNewExpression(parent)) &&
-      parent.expression === node
-    ) {
-      return scip.scip.SyntaxKind.IdentifierFunction
-    }
-    if (ts.isPropertyAccessExpression(parent) && parent.name === node) {
-      const grandparent = parent.parent
-      if (
-        (ts.isCallExpression(grandparent) || ts.isNewExpression(grandparent)) &&
-        grandparent.expression === parent
-      ) {
-        return scip.scip.SyntaxKind.IdentifierFunction
-      }
-    }
-    return undefined
-  }
-
-  private pushOccurrence(occurrence: scip.scip.Occurrence): void {
-    const key = `${occurrence.range.join(':')} ${occurrence.symbol_roles} ${occurrence.symbol}`
+  private pushOccurrence(occurrence: Occurrence): void {
+    const key = `${Range.fromOccurrence(occurrence).toString()} ${occurrence.symbolRoles} ${occurrence.symbol}`
     if (this.occurrenceKeys.has(key)) {
       return
     }
@@ -567,8 +485,8 @@ export class FileIndexer {
   private relationships(
     declaration: ts.Node,
     declarationSymbol: ScipSymbol
-  ): scip.scip.Relationship[] {
-    const relationships: scip.scip.Relationship[] = []
+  ): Relationship[] {
+    const relationships: Relationship[] = []
     const isAddedSymbol = new Set<string>()
     const pushImplementation = (
       node: ts.NamedDeclaration,
@@ -588,10 +506,10 @@ export class FileIndexer {
       }
       isAddedSymbol.add(symbol.value)
       relationships.push(
-        new scip.scip.Relationship({
+        create(RelationshipSchema, {
           symbol: symbol.value,
-          is_implementation: true,
-          is_reference: isReferences,
+          isImplementation: true,
+          isReference: isReferences,
         })
       )
     }
@@ -738,31 +656,13 @@ export class FileIndexer {
     if (fromCache) {
       return fromCache
     }
-    // svelte2tsx introduces declarations with no user-authored identity.
-    // Normalize those declarations before the regular SCIP symbol algorithm
-    // assigns local or generated-name symbols to them.
+    // Use the declaration's source info, since references can cross files.
     const sourceInfo = this.sourceInfos.get(node.getSourceFile())
-    const canonicalDeclaration = sourceInfo?.canonicalDeclaration(node)
-    if (canonicalDeclaration && canonicalDeclaration !== node) {
-      // Store auto-subscriptions resolve to the original store, while generic
-      // parameters owned by the generated $$render resolve to the component.
-      return this.cached(node, this.scipSymbol(canonicalDeclaration))
-    }
-    if (sourceInfo?.isComponentPropsDeclaration(node)) {
-      // Give generated inline component props a stable, cross-file identity so
-      // component attributes navigate to their declaration in the .svelte file.
-      return this.cached(
-        node,
-        ScipSymbol.global(
-          this.scipSymbol(node.getSourceFile()),
-          typeDescriptor('Props')
-        )
-      )
-    }
-    if (sourceInfo?.isComponentDeclaration(node)) {
-      // The generated default export has no source range. Use the file symbol
-      // so imports and component tags navigate to the component document.
-      return this.cached(node, this.scipSymbol(node.getSourceFile()))
+    const declarationSymbol = sourceInfo?.declarationSymbol(node, declaration =>
+      this.scipSymbol(declaration)
+    )
+    if (declarationSymbol !== undefined) {
+      return this.cached(node, declarationSymbol)
     }
     if (ts.isBlock(node)) {
       return ScipSymbol.empty()
@@ -796,20 +696,6 @@ export class FileIndexer {
       return this.cached(node, symbol)
     }
 
-    if (
-      ts.isPropertyAssignment(node) &&
-      sourceInfo?.isComponentPropsDeclaration(node.parent)
-    ) {
-      // JavaScript-mode legacy components express props as generated object
-      // properties rather than a type. Give them the same stable Props members.
-      return this.cached(
-        node,
-        ScipSymbol.global(
-          this.scipSymbol(node.parent),
-          termDescriptor(node.name.getText())
-        )
-      )
-    }
     if (
       ts.isPropertyAssignment(node) ||
       ts.isShorthandPropertyAssignment(node)
@@ -852,7 +738,7 @@ export class FileIndexer {
             return this.scipSymbol(decl)
           }
         } catch {
-          // TODO: https://github.com/sourcegraph/lsif-typescript/issues/34
+          // TODO: https://github.com/sourcegraph/scip-typescript/issues/34
           // continue regardless of error, the TypeScript compiler tends to
           // trigger stack overflows in getTypeOfSymbolAtLocation and we
           // don't know why yet.
@@ -917,7 +803,7 @@ export class FileIndexer {
     this.globalSymbolTable.set(node, symbol)
     return symbol
   }
-  private descriptor(node: ts.Node): scip.scip.Descriptor | undefined {
+  private descriptor(node: ts.Node): Descriptor | undefined {
     if (
       ts.isInterfaceDeclaration(node) ||
       ts.isEnumDeclaration(node) ||
@@ -1122,7 +1008,7 @@ export class FileIndexer {
   private static diagnosticsFor(
     sym: ts.Symbol,
     isDefinition: boolean
-  ): scip.scip.Diagnostic[] | undefined {
+  ): Diagnostic[] | undefined {
     // Currently, the logic below only supports deprecation
     // diagnostics. Since linters typically only emit such
     // diagnostics at reference sites, skip the check if we're
@@ -1136,13 +1022,13 @@ export class FileIndexer {
     const deprecatedTag = jsDocTags.find(tag => tag.name === 'deprecated')
     if (deprecatedTag) {
       return [
-        new scip.scip.Diagnostic({
-          severity: scip.scip.Severity.Information,
+        create(DiagnosticSchema, {
+          severity: Severity.Information,
           code: 'DEPRECATED',
           // jsDocInfo.text is a tokenized representation of the tag text.
           // Concatenate the elements to get the full message
           message: deprecatedTag.text?.map(part => part.text).join(''),
-          tags: [scip.scip.DiagnosticTag.Deprecated],
+          tags: [DiagnosticTag.Deprecated],
         }),
       ]
     }
@@ -1242,11 +1128,22 @@ function scriptElementKind(
   return ts.ScriptElementKind.unknown
 }
 
+// Signatures use TypeScript syntax even for JavaScript and Svelte sources.
+function signatureDocumentation(text: string): Signature | undefined {
+  if (text === '') {
+    return undefined
+  }
+  return create(SignatureSchema, {
+    language: 'typescript',
+    text: text.toWellFormed(),
+  })
+}
+
 function symbolKind(
   declaration: ts.Node,
   sym: ts.Symbol
-): scip.scip.SymbolInformation.Kind {
-  const Kind = scip.scip.SymbolInformation.Kind
+): SymbolInformation_Kind {
+  const Kind = SymbolInformation_Kind
 
   if (ts.isClassLike(declaration)) {
     return Kind.Class
@@ -1338,8 +1235,8 @@ function hasStaticModifier(node: ts.Node): boolean {
 
 function variableKind(
   declaration: ts.VariableDeclaration
-): scip.scip.SymbolInformation.Kind {
-  const Kind = scip.scip.SymbolInformation.Kind
+): SymbolInformation_Kind {
+  const Kind = SymbolInformation_Kind
   const parent = declaration.parent
   if (
     ts.isVariableDeclarationList(parent) &&
@@ -1352,8 +1249,8 @@ function variableKind(
 
 function bindingElementKind(
   declaration: ts.BindingElement
-): scip.scip.SymbolInformation.Kind {
-  const Kind = scip.scip.SymbolInformation.Kind
+): SymbolInformation_Kind {
+  const Kind = SymbolInformation_Kind
   let owner: ts.Node = declaration.parent
   while (
     ts.isBindingElement(owner) ||
@@ -1369,13 +1266,6 @@ function bindingElementKind(
     return variableKind(owner)
   }
   return Kind.Variable
-}
-
-function symbolDisplayName(sym: ts.Symbol, declaration: ts.Node): string {
-  const named = declarationName(declaration)
-  const text = named?.getText()
-  if (text) return text.replace(/^['"`]|['"`]$/g, '')
-  return sym.getName()
 }
 
 function declarationName(node: ts.Node): ts.Node | undefined {

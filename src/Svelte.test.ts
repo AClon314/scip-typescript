@@ -2,16 +2,16 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 
+import type { Document } from '@scip-code/scip'
 import { svelte2tsx } from 'svelte2tsx'
 import * as ts from 'typescript'
 import { test } from 'uvu'
 import * as assert from 'uvu/assert'
 
-import { GlobalCache, ProjectOptions } from './CommandLineOptions'
-import { ProjectIndexer } from './ProjectIndexer'
-import * as scip from './scip'
-import { SourceInfo } from './SourceInfo'
-import { SvelteSupport } from './Svelte'
+import { GlobalCache, ProjectOptions } from './CommandLineOptions.js'
+import { ProjectIndexer } from './ProjectIndexer.js'
+import { SourceInfo } from './SourceInfo.js'
+import { SvelteSupport } from './Svelte.js'
 
 test('svelte2tsx generated declaration conventions', () => {
   const transformed = svelte2tsx(
@@ -34,7 +34,7 @@ test('svelte2tsx generated declaration conventions', () => {
 
   const legacy = svelte2tsx(
     `<script lang="ts">
-      import { count } from './stores'
+      import { count } from './stores.js'
       export let value: string
     </script>
     <span>{$count}: {value}</span>`,
@@ -140,7 +140,7 @@ test('no-global-caches keeps Svelte source information project-local', () => {
       indexedFiles: new Set(),
       sourceInfos: new Map(),
     }
-    const documents: scip.scip.Document[] = []
+    const documents: Document[] = []
     const options: ProjectOptions = {
       cwd: directory,
       projectRoot: directory,

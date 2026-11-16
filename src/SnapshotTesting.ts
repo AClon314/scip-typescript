@@ -1,15 +1,22 @@
-import { Input } from './Input'
-import { Range } from './Range'
-import { scip } from './scip'
+import {
+  type Document,
+  type Occurrence,
+  type Relationship,
+  Severity,
+  type SymbolInformation,
+  SymbolInformation_Kind,
+  SymbolRole,
+} from '@scip-code/scip'
+
+import { Input } from './Input.js'
+import { Range } from './Range.js'
 
 const stripIndexerPrefix = 'scip-typescript npm '
 const commentSyntax = '//'
 const formatOptionsPrefix = '// format-options:'
 
-function getSymbolTable(
-  doc: scip.Document
-): Map<string, scip.SymbolInformation> {
-  const symbolTable = new Map<string, scip.SymbolInformation>()
+function getSymbolTable(doc: Document): Map<string, SymbolInformation> {
+  const symbolTable = new Map<string, SymbolInformation>()
   for (const symbol of doc.symbols) {
     symbolTable.set(symbol.symbol, symbol)
   }
@@ -18,13 +25,11 @@ function getSymbolTable(
 
 function parseOptions(lines: string[]): {
   showDocs: boolean
-  showExternalSymbols: boolean
   showKinds: boolean
   showRanges: boolean
 } {
   const formatOptions = {
     showDocs: false,
-    showExternalSymbols: false,
     showKinds: false,
     showRanges: false,
   }
@@ -60,13 +65,13 @@ function symbolNameForSnapshot(fullName: string): string {
 
 export function formatSnapshot(
   input: Input,
-  doc: scip.Document,
-  externalSymbols: scip.SymbolInformation[] = []
+  doc: Document,
+  externalSymbols: SymbolInformation[] = []
 ): string {
   const out: string[] = [`${commentSyntax} language ${doc.language}\n`]
   const symbolTable = getSymbolTable(doc)
 
-  const externalSymbolTable: Map<string, scip.SymbolInformation> = new Map()
+  const externalSymbolTable: Map<string, SymbolInformation> = new Map()
   for (const externalSymbol of externalSymbols) {
     externalSymbolTable.set(externalSymbol.symbol, externalSymbol)
   }
@@ -77,17 +82,14 @@ export function formatSnapshot(
   const formatOptions = parseOptions(input.lines)
 
   for (const occurrence of doc.occurrences) {
-    const isDefinition =
-      (occurrence.symbol_roles & scip.SymbolRole.Definition) > 0
+    const isDefinition = (occurrence.symbolRoles & SymbolRole.Definition) > 0
     if (isDefinition) {
       symbolsWithDefinitions.add(occurrence.symbol)
     }
 
-    if (formatOptions.showRanges && occurrence.enclosing_range.length > 0) {
-      enclosingRanges.push({
-        range: Range.fromLsif(occurrence.enclosing_range),
-        symbol: occurrence.symbol,
-      })
+    const enclosingRange = Range.fromTypedRange(occurrence.typedEnclosingRange)
+    if (formatOptions.showRanges && enclosingRange) {
+      enclosingRanges.push({ range: enclosingRange, symbol: occurrence.symbol })
     }
   }
 
@@ -133,19 +135,19 @@ export function formatSnapshot(
       prefix += ' '.repeat(range.start.character - 2)
     }
 
-    const pushOneDoc = (docs: string[], external: boolean): void => {
+    const pushOneDoc = (info: SymbolInformation, external: boolean): void => {
       if (!formatOptions.showDocs) {
         return
       }
 
-      for (const documentation of docs) {
-        for (const [idx, line] of documentation.split('\n').entries()) {
+      const pushLines = (label: string, lines: string[]): void => {
+        for (const [idx, line] of lines.entries()) {
           out.push(prefix)
           if (idx === 0) {
             if (external) {
               out.push('external ')
             }
-            out.push('documentation ')
+            out.push(label + ' ')
           } else {
             out.push('            > ')
           }
@@ -155,49 +157,56 @@ export function formatSnapshot(
           }
         }
       }
+
+      for (const documentation of info.documentation) {
+        pushLines('documentation', documentation.split('\n'))
+      }
+      const signature = info.signatureDocumentation
+      if (signature) {
+        pushLines('signature_documentation', [
+          signature.language,
+          ...signature.text.split('\n'),
+        ])
+      }
     }
 
-    const pushOneRelationship = (relationships: scip.Relationship[]): void => {
+    const pushOneRelationship = (relationships: Relationship[]): void => {
       relationships.sort((a, b) => a.symbol.localeCompare(b.symbol))
 
       for (const relationship of relationships) {
         out.push(prefix)
         out.push('relationship')
-        if (relationship.is_implementation) {
+        if (relationship.isImplementation) {
           out.push(' implementation')
         }
-        if (relationship.is_reference) {
+        if (relationship.isReference) {
           out.push(' reference')
         }
-        if (relationship.is_type_definition) {
+        if (relationship.isTypeDefinition) {
           out.push(' type_definition')
         }
         out.push(' ' + symbolNameForSnapshot(relationship.symbol))
       }
     }
 
-    const pushKind = (kind: scip.SymbolInformation.Kind): void => {
+    const pushKind = (kind: SymbolInformation_Kind): void => {
       if (!formatOptions.showKinds) {
         return
       }
       out.push(prefix)
-      out.push(`kind ${scip.SymbolInformation.Kind[kind]}`)
+      out.push(`kind ${SymbolInformation_Kind[kind]}`)
     }
 
     const externalSymbol = externalSymbolTable.get(symbol)
     if (externalSymbol) {
-      if (formatOptions.showExternalSymbols) {
-        out.push(prefix)
-        out.push(`external SymbolInformation ${symbolNameForSnapshot(symbol)}`)
-      }
       pushKind(externalSymbol.kind)
-      pushOneDoc(externalSymbol.documentation, true)
+      pushOneDoc(externalSymbol, true)
       pushOneRelationship(externalSymbol.relationships)
     } else {
       const info = symbolTable.get(symbol)
       if (info) {
         pushKind(info.kind)
-        pushOneDoc(info.documentation, false)
+        pushOneDoc(info, false)
         pushOneRelationship(info.relationships)
       }
     }
@@ -244,13 +253,13 @@ export function formatSnapshot(
     //  This is the only case where we would need to do this.
     if (occurrenceIndex === 0) {
       const occurrence = doc.occurrences[occurrenceIndex]
-      const range = Range.fromLsif(occurrence.range)
+      const range = Range.fromOccurrence(occurrence)
 
       // This is essentially a "file-based" item.
       //  This guarantees that this sits above everything else in the file.
       if (range.start.character === 0 && range.end.character === 0) {
         const isDefinition =
-          (occurrence.symbol_roles & scip.SymbolRole.Definition) > 0
+          (occurrence.symbolRoles & SymbolRole.Definition) > 0
         out.push(commentSyntax)
         out.push(' < ')
         out.push(isDefinition ? 'definition' : 'reference')
@@ -273,7 +282,8 @@ export function formatSnapshot(
     out.push('\n')
     while (
       occurrenceIndex < doc.occurrences.length &&
-      doc.occurrences[occurrenceIndex].range[0] === lineNumber
+      Range.fromOccurrence(doc.occurrences[occurrenceIndex]).start.line ===
+        lineNumber
     ) {
       const occurrence = doc.occurrences[occurrenceIndex]
       occurrenceIndex++
@@ -282,11 +292,10 @@ export function formatSnapshot(
         continue
       }
 
-      if (occurrence.range.length > 3) {
+      const range = Range.fromOccurrence(occurrence)
+      if (!range.isSingleLine()) {
         throw new Error('not yet implemented, multi-line ranges')
       }
-
-      const range = Range.fromLsif(occurrence.range)
 
       out.push(commentSyntax)
       const isStartOfLine = range.start.character === 0
@@ -305,8 +314,7 @@ export function formatSnapshot(
       }
       out.push('^'.repeat(caretLength))
       out.push(' ')
-      const isDefinition =
-        (occurrence.symbol_roles & scip.SymbolRole.Definition) > 0
+      const isDefinition = (occurrence.symbolRoles & SymbolRole.Definition) > 0
       out.push(isDefinition ? 'definition' : 'reference')
       out.push(' ')
       const symbol = symbolNameForSnapshot(occurrence.symbol)
@@ -318,7 +326,7 @@ export function formatSnapshot(
         for (const diagnostic of occurrence.diagnostics) {
           const indent = ' '.repeat(range.start.character - 2)
           out.push(commentSyntax + indent)
-          out.push(`diagnostic ${scip.Severity[diagnostic.severity]}:\n`)
+          out.push(`diagnostic ${Severity[diagnostic.severity]}:\n`)
           if (diagnostic.message) {
             for (const messageLine of diagnostic.message.split('\n')) {
               out.push(`${commentSyntax + indent}> ${messageLine}\n`)
@@ -336,8 +344,8 @@ export function formatSnapshot(
   return out.join('')
 }
 
-function occurrencesByLine(a: scip.Occurrence, b: scip.Occurrence): number {
-  return Range.fromLsif(a.range).compare(Range.fromLsif(b.range))
+function occurrencesByLine(a: Occurrence, b: Occurrence): number {
+  return Range.fromOccurrence(a).compare(Range.fromOccurrence(b))
 }
 
 function enclosingRangesByLine(

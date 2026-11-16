@@ -3,14 +3,21 @@ import { join } from 'path'
 import * as path from 'path'
 import * as process from 'process'
 
+import { fromBinary } from '@bufbuild/protobuf'
+import {
+  type Index,
+  IndexSchema,
+  PositionEncoding,
+  SymbolInformation_Kind,
+} from '@scip-code/scip'
 import * as Diff from 'diff'
 import { test } from 'uvu'
 import * as assert from 'uvu/assert'
 
-import { Input } from './Input'
-import { indexCommand } from './main'
-import * as scip from './scip'
-import { formatSnapshot } from './SnapshotTesting'
+import { Input } from './Input.js'
+import { indexCommand } from './main.js'
+import { Range } from './Range.js'
+import { formatSnapshot } from './SnapshotTesting.js'
 
 function isUpdateSnapshot(): boolean {
   return process.argv.includes('--update-snapshots')
@@ -39,7 +46,7 @@ const generatedSvelteIdentifier =
   /__sveltets|__SvelteComponent_|\$\$render|\$\$ComponentProps/
 const unstableSveltePropSymbol = /\/Props#typeLiteral\d+:/
 
-function assertStableSvelteSymbols(index: scip.scip.Index): void {
+function assertStableSvelteSymbols(index: Index): void {
   for (const document of index.documents) {
     for (const occurrence of document.occurrences) {
       if (generatedSvelteIdentifier.test(occurrence.symbol)) {
@@ -50,7 +57,11 @@ function assertStableSvelteSymbols(index: scip.scip.Index): void {
       }
     }
     for (const symbol of document.symbols) {
-      const text = [symbol.symbol, ...symbol.documentation].join('\n')
+      const text = [
+        symbol.symbol,
+        ...symbol.documentation,
+        symbol.signatureDocumentation?.text ?? '',
+      ].join('\n')
       if (generatedSvelteIdentifier.test(text)) {
         throw new Error(`generated Svelte documentation leaked: ${text}`)
       }
@@ -93,50 +104,44 @@ for (const snapshotDirectory of snapshotDirectories) {
     if (inferTsconfig) {
       fs.rmSync(tsconfigJsonPath)
     }
-    const index = scip.scip.Index.deserializeBinary(
+    const index = fromBinary(
+      IndexSchema,
       fs.readFileSync(path.join(inputRoot, 'index.scip'))
     )
     fs.mkdirSync(outputRoot, { recursive: true })
     fs.renameSync(output, path.join(outputRoot, 'index.scip'))
     if (index.documents.length === 0) {
-      throw new Error('empty LSIF index')
+      throw new Error('empty SCIP index')
     }
     if (index.documents.some(document => document.language === 'Svelte')) {
       assertStableSvelteSymbols(index)
     }
     const documentPaths = new Set<string>()
     const duplicateDocuments: string[] = []
+    const nonUTF16Documents: string[] = []
     for (const document of index.documents) {
-      if (documentPaths.has(document.relative_path)) {
-        duplicateDocuments.push(document.relative_path)
+      if (documentPaths.has(document.relativePath)) {
+        duplicateDocuments.push(document.relativePath)
       }
-      documentPaths.add(document.relative_path)
+      documentPaths.add(document.relativePath)
+      if (
+        document.positionEncoding !==
+        PositionEncoding.UTF16CodeUnitOffsetFromLineStart
+      ) {
+        nonUTF16Documents.push(document.relativePath)
+      }
     }
     assert.equal(duplicateDocuments, [], 'SCIP document paths should be unique')
+    assert.equal(
+      nonUTF16Documents,
+      [],
+      'SCIP documents should declare UTF-16 position encoding'
+    )
     const symbolInformation = new Set(
       index.documents.flatMap(document =>
         document.symbols.map(symbol => symbol.symbol)
       )
     )
-    const externalSymbolInformation = new Set(
-      index.external_symbols.map(symbol => symbol.symbol)
-    )
-    assert.equal(
-      externalSymbolInformation.size,
-      index.external_symbols.length,
-      'external SymbolInformation should be unique'
-    )
-    assert.equal(
-      index.external_symbols
-        .map(symbol => symbol.symbol)
-        .filter(symbol => symbolInformation.has(symbol)),
-      [],
-      'symbols should not be both internal and external'
-    )
-    const availableSymbols = new Set([
-      ...symbolInformation,
-      ...externalSymbolInformation,
-    ])
     const indexedPackages = new Set(
       [...symbolInformation]
         .filter(symbol => !symbol.startsWith('local '))
@@ -154,12 +159,12 @@ for (const snapshotDirectory of snapshotDirectories) {
       assert.equal(
         duplicateSymbols,
         [],
-        `${document.relative_path} should not contain duplicate SymbolInformation`
+        `${document.relativePath} should not contain duplicate SymbolInformation`
       )
       const occurrences = new Set<string>()
       const duplicateOccurrences: string[] = []
       for (const occurrence of document.occurrences) {
-        const key = `${occurrence.range.join(':')} ${occurrence.symbol_roles} ${occurrence.symbol}`
+        const key = `${Range.fromOccurrence(occurrence).toString()} ${occurrence.symbolRoles} ${occurrence.symbol}`
         if (occurrences.has(key)) {
           duplicateOccurrences.push(key)
         }
@@ -168,36 +173,7 @@ for (const snapshotDirectory of snapshotDirectories) {
       assert.equal(
         duplicateOccurrences,
         [],
-        `${document.relative_path} should not contain duplicate occurrences`
-      )
-      const missingOccurrenceSymbols = document.occurrences
-        .map(occurrence => occurrence.symbol)
-        .filter(
-          symbol =>
-            symbol &&
-            (symbol.startsWith('local ')
-              ? !symbols.has(symbol)
-              : !availableSymbols.has(symbol))
-        )
-      assert.equal(
-        missingOccurrenceSymbols,
-        [],
-        `${document.relative_path} occurrences should have SymbolInformation`
-      )
-      const missingRelationshipSymbols = document.symbols
-        .flatMap(symbol => symbol.relationships)
-        .map(relationship => relationship.symbol)
-        .filter(
-          symbol =>
-            symbol &&
-            (symbol.startsWith('local ')
-              ? !symbols.has(symbol)
-              : !availableSymbols.has(symbol))
-        )
-      assert.equal(
-        missingRelationshipSymbols,
-        [],
-        `${document.relative_path} relationship targets should have SymbolInformation`
+        `${document.relativePath} should not contain duplicate occurrences`
       )
       const missingInternalSymbols = document.occurrences
         .map(occurrence => occurrence.symbol)
@@ -210,18 +186,17 @@ for (const snapshotDirectory of snapshotDirectories) {
       assert.equal(
         missingInternalSymbols,
         [],
-        `${document.relative_path} occurrences in indexed packages should have SymbolInformation`
+        `${document.relativePath} occurrences in indexed packages should have SymbolInformation`
       )
       assert.ok(
         document.language,
-        `${document.relative_path} should have a SCIP document language`
+        `${document.relativePath} should have a SCIP document language`
       )
-      if (document.relative_path === 'src/symbol-kinds.ts') {
+      if (document.relativePath === 'src/symbol-kinds.ts') {
         assert.equal(
           document.symbols
             .filter(
-              symbol =>
-                symbol.kind === scip.scip.SymbolInformation.Kind.UnspecifiedKind
+              symbol => symbol.kind === SymbolInformation_Kind.UnspecifiedKind
             )
             .map(symbol => symbol.symbol),
           [],
@@ -229,19 +204,19 @@ for (const snapshotDirectory of snapshotDirectories) {
         )
       }
       if (
-        document.relative_path.endsWith('.svelte') &&
+        document.relativePath.endsWith('.svelte') &&
         document.language !== 'Svelte'
       ) {
         throw new Error('Svelte document is missing the svelte language')
       }
-      const inputPath = path.join(inputRoot, document.relative_path)
+      const inputPath = path.join(inputRoot, document.relativePath)
       const relativeToInputDirectory = path.relative(inputDirectory, inputPath)
       const outputPath = path.resolve(outputDirectory, relativeToInputDirectory)
       const expected: string = fs.existsSync(outputPath)
         ? fs.readFileSync(outputPath).toString()
         : ''
       const input = Input.fromFile(inputPath)
-      const obtained = formatSnapshot(input, document, index.external_symbols)
+      const obtained = formatSnapshot(input, document)
       if (obtained === expected) {
         // Test passed
         continue

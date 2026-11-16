@@ -2,18 +2,26 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 
+import { create } from '@bufbuild/protobuf'
+import {
+  DiagnosticSchema,
+  DocumentSchema,
+  OccurrenceSchema,
+  SymbolRole,
+} from '@scip-code/scip'
 import * as ts from 'typescript'
 import { test } from 'uvu'
 import * as assert from 'uvu/assert'
 
-import { GlobalCache, ProjectOptions } from './CommandLineOptions'
+import { GlobalCache, ProjectOptions } from './CommandLineOptions.js'
+import { Position } from './Position.js'
 import {
   deduplicateOccurrences,
   languageForFileName,
   prettyMilliseconds,
   ProjectIndexer,
-} from './ProjectIndexer'
-import * as scip from './scip'
+} from './ProjectIndexer.js'
+import { Range } from './Range.js'
 
 function minute(x: number): number {
   return x * 60 * 1000
@@ -95,20 +103,22 @@ test('only deduplicates documents after successful emission', () => {
 })
 
 test('Svelte occurrence deduplication preserves definition metadata', () => {
-  const reference = new scip.scip.Occurrence({
-    range: [1, 2, 3],
+  const range = new Range(new Position(1, 2), new Position(1, 3))
+  const enclosingRange = new Range(new Position(1, 0), new Position(5, 0))
+  const reference = create(OccurrenceSchema, {
+    typedRange: range.toTypedRange(),
     symbol: 'local 0',
   })
-  const definition = new scip.scip.Occurrence({
-    range: [1, 2, 3],
-    enclosing_range: [1, 0, 5, 0],
+  const definition = create(OccurrenceSchema, {
+    typedRange: range.toTypedRange(),
+    typedEnclosingRange: enclosingRange.toTypedEnclosingRange(),
     symbol: 'local 0',
-    symbol_roles: scip.scip.SymbolRole.Definition,
+    symbolRoles: SymbolRole.Definition,
     diagnostics: [
-      new scip.scip.Diagnostic({ message: 'definition diagnostic' }),
+      create(DiagnosticSchema, { message: 'definition diagnostic' }),
     ],
   })
-  const document = new scip.scip.Document({
+  const document = create(DocumentSchema, {
     occurrences: [reference, definition],
   })
 
@@ -116,7 +126,10 @@ test('Svelte occurrence deduplication preserves definition metadata', () => {
 
   assert.is(document.occurrences.length, 1)
   assert.is(document.occurrences[0], definition)
-  assert.equal(document.occurrences[0].enclosing_range, [1, 0, 5, 0])
+  assert.equal(
+    Range.fromTypedRange(document.occurrences[0].typedEnclosingRange),
+    enclosingRange
+  )
   assert.is(
     document.occurrences[0].diagnostics[0].message,
     'definition diagnostic'

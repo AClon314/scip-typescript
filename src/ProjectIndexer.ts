@@ -1,16 +1,30 @@
 import * as path from 'path'
 
+import { create } from '@bufbuild/protobuf'
+import {
+  type Document,
+  DocumentSchema,
+  IndexSchema,
+  type Occurrence,
+  PositionEncoding,
+  SymbolRole,
+} from '@scip-code/scip'
 import ProgressBar from 'progress'
 import * as ts from 'typescript'
 
-import { GlobalCache, ProjectOptions } from './CommandLineOptions'
-import { FileIndexer } from './FileIndexer'
-import { Input } from './Input'
-import { Packages } from './Packages'
-import * as scip from './scip'
-import { ScipSymbol } from './ScipSymbol'
-import { SourceInfo, typescriptSourceInfo } from './SourceInfo'
-import { isSvelteFile, SvelteSupport } from './Svelte'
+import { GlobalCache, ProjectOptions } from './CommandLineOptions.js'
+import { FileIndexer } from './FileIndexer.js'
+import { Input } from './Input.js'
+import { Packages } from './Packages.js'
+import { Range } from './Range.js'
+import { ScipSymbol } from './ScipSymbol.js'
+import { SourceInfo, typescriptSourceInfo } from './SourceInfo.js'
+import {
+  isSvelteFile,
+  sanitizeSvelteDocumentation,
+  svelteShimPath,
+  SvelteSupport,
+} from './Svelte.js'
 
 function createCompilerHost(
   cache: GlobalCache,
@@ -45,6 +59,10 @@ function createCompilerHost(
         options,
         containingSourceFile
       )
+    // A host that resolves modules itself must also provide its cache.
+    // Otherwise createProgram runs without one, and every source file parses
+    // and keeps its own copy of the nearest package.json.
+    host.getModuleResolutionCache = () => svelte.moduleResolutionCache
   }
 
   if (projectOptions.globalCaches) {
@@ -113,12 +131,14 @@ export class ProjectIndexer {
   private packages: Packages
   private indexedFiles: Set<string>
   private sourceInfos: Map<ts.SourceFile, SourceInfo>
+  private readonly hasSvelte: boolean
   constructor(
     public readonly config: ts.ParsedCommandLine,
     public readonly options: ProjectOptions,
     cache: GlobalCache
   ) {
     const hasSvelte = config.fileNames.some(isSvelteFile)
+    this.hasSvelte = hasSvelte
     const sourceInfos = options.globalCaches
       ? cache.sourceInfos
       : new Map<ts.SourceFile, SourceInfo>()
@@ -135,7 +155,7 @@ export class ProjectIndexer {
           // Ambient declarations for the __sveltets helpers emitted by
           // svelte2tsx. They let TypeScript infer component props and generics,
           // but are not in config.fileNames and therefore are not indexed.
-          require.resolve('svelte2tsx/svelte-shims-v4.d.ts'),
+          svelteShimPath(),
         ]
       : config.fileNames
     this.program = ts.createProgram(rootNames, config.options, host)
@@ -202,13 +222,15 @@ export class ProjectIndexer {
       }
       const sourceInfo =
         this.sourceInfos.get(sourceFile) ?? typescriptSourceInfo(sourceFile)
-      const document = new scip.scip.Document({
+      const document = create(DocumentSchema, {
         language:
           sourceInfo.language ?? languageForFileName(sourceInfo.fileName),
-        relative_path: path.relative(this.options.cwd, sourceInfo.fileName),
+        relativePath: path.relative(this.options.cwd, sourceInfo.fileName),
         occurrences: [],
+        // TypeScript and Svelte source map positions count UTF-16 code units.
+        positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart,
       })
-      const input = new Input(sourceInfo.fileName, sourceInfo.text)
+      const input = new Input(sourceInfo.fileName, sourceInfo.originalText)
       const visitor = new FileIndexer(
         this.checker,
         this.options,
@@ -219,7 +241,10 @@ export class ProjectIndexer {
         this.packages,
         sourceFile,
         sourceInfo,
-        this.sourceInfos
+        this.sourceInfos,
+        // TypeScript callers can expose generated component types in inferred
+        // signatures too. Apply cleanup to every file in Svelte projects.
+        this.hasSvelte ? sanitizeSvelteDocumentation : value => value
       )
       try {
         visitor.index()
@@ -229,12 +254,13 @@ export class ProjectIndexer {
           error
         )
       }
+      sourceInfo.releaseCaches()
       if (sourceInfo.isSvelte) {
         deduplicateOccurrences(visitor.document)
       }
       if (visitor.document.occurrences.length > 0) {
         this.options.writeIndex(
-          new scip.scip.Index({
+          create(IndexSchema, {
             documents: [visitor.document],
           })
         )
@@ -271,33 +297,33 @@ export function languageForFileName(fileName: string): string | undefined {
   return undefined
 }
 
-export function deduplicateOccurrences(document: scip.scip.Document): void {
-  const occurrences = new Map<string, scip.scip.Occurrence>()
+export function deduplicateOccurrences(document: Document): void {
+  const occurrences = new Map<string, Occurrence>()
   for (const occurrence of document.occurrences) {
-    const key = `${occurrence.range.join(':')} ${occurrence.symbol}`
+    const key = `${Range.fromOccurrence(occurrence).toString()} ${occurrence.symbol}`
     const existing = occurrences.get(key)
     if (existing) {
-      const symbolRoles = existing.symbol_roles | occurrence.symbol_roles
+      const symbolRoles = existing.symbolRoles | occurrence.symbolRoles
       const existingIsDefinition =
-        (existing.symbol_roles & scip.scip.SymbolRole.Definition) !== 0
+        (existing.symbolRoles & SymbolRole.Definition) !== 0
       const occurrenceIsDefinition =
-        (occurrence.symbol_roles & scip.scip.SymbolRole.Definition) !== 0
+        (occurrence.symbolRoles & SymbolRole.Definition) !== 0
       // svelte2tsx can map a generated reference and definition to the same
       // source range. Keep the definition as the survivor because it carries
       // the enclosing range and diagnostics associated with the declaration.
       if (occurrenceIsDefinition && !existingIsDefinition) {
-        occurrence.symbol_roles = symbolRoles
-        if (occurrence.enclosing_range.length === 0) {
-          occurrence.enclosing_range = existing.enclosing_range
+        occurrence.symbolRoles = symbolRoles
+        if (occurrence.typedEnclosingRange.case === undefined) {
+          occurrence.typedEnclosingRange = existing.typedEnclosingRange
         }
         if (occurrence.diagnostics.length === 0) {
           occurrence.diagnostics = existing.diagnostics
         }
         occurrences.set(key, occurrence)
       } else {
-        existing.symbol_roles = symbolRoles
-        if (existing.enclosing_range.length === 0) {
-          existing.enclosing_range = occurrence.enclosing_range
+        existing.symbolRoles = symbolRoles
+        if (existing.typedEnclosingRange.case === undefined) {
+          existing.typedEnclosingRange = occurrence.typedEnclosingRange
         }
         if (existing.diagnostics.length === 0) {
           existing.diagnostics = occurrence.diagnostics
